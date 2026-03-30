@@ -1,0 +1,287 @@
+Nice — below is a **deep, developer-focused product spec** for the app: purely technical (architecture, data, APIs, UX flow, infra, security, testing, observability, dev workflow). I’ll assume the “chat-first + full-card with parts” interaction model you asked for and build everything around that mental model.
+
+I use # headers to keep it scannable — dive into any section you want me to expand into wireframes, API stubs, or runnable prototypes.
+
+# Vision (developer-first)
+
+A chat-first consumer agent app where the user talks naturally. For each user request the system opens a **full Intent Card** (single UI surface) that contains **collapsible parts** (Essentials / People & Notes / Provider / Options & Payment / Summary). Parts are progressive (essentials open by default), highly keyboard-friendly, and support inline edits. The backend orchestrates connectors (aggregator APIs or direct partner APIs) and presents normalized offers to the UI. The system guarantees deterministic state transitions, idempotent transactions, clear audit logs, and strong privacy/security for payment and PII.
+
+# High-level architecture
+
+* **Frontend:** Single-page React app (TypeScript), TailwindCSS, component library, Framer Motion for micro-animations, Storybook for components. Chat feed + active card component is the main canvas.
+* **API Gateway:** Fronts all external traffic (REST + GraphQL edge); does authentication, routing, rate limiting, per-user throttling.
+* **Backend (Domain services):**
+
+  * **Dialog & Intent Service** (handles NLU, slot state machine, prompt templates).
+  * **Offer Aggregator / Adapter Layer** (wraps each provider API, returns normalized offers).
+  * **Transaction Service** (handles payments, idempotency, tokenization).
+  * **User Service / Profile** (stores preferences, saved places, payment tokens references).
+  * **Activity/Receipts Service** (immutable receipts and audit logs).
+  * **ML & Orchestration Layer** (LLM orchestrator, NLU extractors, caching).
+* **Data stores:** Postgres (primary relational), Redis (caching, locks, ephemeral price locks), Vector DB (optional for personalization/memory), S3 (assets).
+* **Async bus:** Kafka or RabbitMQ for event-driven decoupling (offers, confirmations, webhooks).
+* **Realtime channel:** WebSocket or server-sent events for live price/ETA updates.
+* **Secrets & Vault:** HashiCorp Vault or cloud KMS for encryption keys; separate payment token vault or third-party payment provider tokenization (recommended).
+* **Infra:** Docker/Kubernetes for services; Terraform/Helm for infra-as-code.
+
+# Frontend design & components
+
+Core principles: keyboard-first, progressive disclosure, small cognitive load per interaction, consistent micro-patterns.
+
+Key components:
+
+* **ChatCanvas** — main feed of agent/user messages; houses the active Intent Card as a sticky bottom card.
+* **IntentCard** — full card composed of parts:
+
+  * Essentials (What / Where / When)
+  * People & Notes
+  * Provider (normalized offers with radio selection)
+  * Options & Payment (save payment toggle, promo, add-ons)
+  * Summary (final review + confirm)
+* **SlotChips** — compact representation for each filled slot (tap to edit).
+* **ProviderList** — normalized rows (name, ETA, price, policy, lock timer).
+* **ActivityFeed** — receipts with unified schema.
+* **CommandBar** — quick command palette (⌘K).
+* **Toasts & Undo** — ephemeral undo after auto actions (60s).
+* **Accessibility:** ARIA roles on chat, speech semantics for screen readers; focus management for keyboard flows.
+
+State management:
+
+* Use **Zustand or Redux Toolkit** for global state (user, draft intent).
+* Use **React Query (TanStack)** for server data (offers, saved places).
+* Local ephemeral state inside IntentCard for optimistic edits; commit to server using update endpoints.
+
+UX flow (how a request progresses)
+
+1. User types: “ride home now.”
+2. App posts to `/intents` (create draft) and opens **IntentCard** with Essentials expanded and other parts collapsed.
+3. User fills Essentials or uses quick buttons (Now / Home).
+4. Frontend commits edits to `/intents/{id}/slots` (PATCH). Backend triggers Offer Aggregator.
+5. Offer aggregator returns normalized offers (POST `/intents/{id}/offers`), UI updates Provider part (show price locks).
+6. User selects provider → UI shows offer details, policy chip, price lock timer.
+7. User optionally opens Options & Payment to select payment method (client holds payment token reference only).
+8. User confirms → backend executes transaction via Transaction Service (idempotent) and emits receipt event; ActivityFeed populated.
+9. Undo window (if autonomy allowed) available; rollback attempts via Transaction Service if supported.
+
+# Data models (JSON examples)
+
+**Intent (draft)**
+
+```json
+{
+  "id": "intent_abc123",
+  "userId": "user_42",
+  "type": "ride",
+  "slots": {
+    "what": "Ride to CDG",
+    "where": null,
+    "whereFrom": "Home",
+    "whereTo": "CDG Airport",
+    "when": "2025-08-23T09:00:00+02:00",
+    "people": ["me"],
+    "provider": "uber",
+    "price": 48.5,
+    "policy": "Free cancel <2min",
+    "note": "Large suitcase"
+  },
+  "guardrails": {
+    "maxPrice": 100,
+    "autonomy": "ask_if_expensive"
+  },
+  "offers": ["offer_1","offer_2"],
+  "status": "draft",
+  "createdAt": "2025-08-22T12:34:00Z",
+  "updatedAt": "2025-08-22T12:35:10Z"
+}
+```
+
+**Normalized Offer**
+
+```json
+{
+  "id": "offer_1",
+  "intentId": "intent_abc123",
+  "providerId": "uber",
+  "providerName": "Uber",
+  "total": 48.5,
+  "currency": "EUR",
+  "etaMin": 10,
+  "policy": "Free cancel <2 min",
+  "lockExpiresAt": "2025-08-22T12:36:10Z",
+  "rawPayload": { /* provider-specific payload for diagnostics */ }
+}
+```
+
+**Receipt**
+
+```json
+{
+  "id": "rcpt_987",
+  "intentId": "intent_abc123",
+  "userId": "user_42",
+  "providerId": "uber",
+  "amount": 48.5,
+  "currency": "EUR",
+  "status": "confirmed",
+  "paymentReference": "stripe_pi_...",
+  "createdAt": "2025-08-22T12:36:36Z"
+}
+```
+
+# API surface (core endpoints)
+
+Use REST + optional GraphQL layer:
+
+* `POST /v1/intents` — create intent draft (returns draft).
+* `GET /v1/intents/{id}` — fetch draft with current offers.
+* `PATCH /v1/intents/{id}/slots` — update slots (partial).
+* `POST /v1/intents/{id}/offers/refresh` — request aggregator to refresh offers.
+* `POST /v1/intents/{id}/confirm` — confirm & execute transaction (idempotency-key required).
+* `POST /v1/intents/{id}/undo` — attempt to undo (if allowed and provider supports).
+* `GET /v1/activity` — list receipts.
+* WebSocket `/ws/user/{userId}` — push offers updates, provider lock expirations, status changes.
+
+API contract principles:
+
+* Always accept `idempotency-key` header for confirm operations.
+* Return structured error codes (`retryable`, `actionable`, `provider_error`) for frontend decisions.
+* All responses include `serverTime` to resolve timezone drift.
+
+# Adapter & connector strategy
+
+* **Adapter pattern**: each external service is wrapped behind a small adapter that returns a *normalized* Offer object and publishes webhooks to update offer statuses.
+* **Capabilities descriptor**: each adapter exposes what it supports (book, cancel, modify, price-lock) so the orchestration layer knows whether full automation is possible.
+* **Fallbacks**: if an API is unavailable, fallback to:
+
+  * cached offers (stale-while-revalidate), or
+  * "assistive mode" where agent pre-fills steps and final click is done by user (UI automation or deep link).
+* **Rate limit handling**: adapters implement per-provider rate limiters, exponential backoff, circuit breakers and queueing.
+
+# Dialogue & NLU architecture
+
+* **NLU pipeline**:
+
+  * Light-weight deterministic extractor (regex + rule-based) for quick slot fill (high precision).
+  * LLM-based intent classification / slot disambiguation for ambiguous inputs (cloud or local LLMs).
+  * Slot state machine per intent type (flow definitions).
+* **Dialog manager**: finite-state machine (Flow definitions as JSON) drives which part is active and what validation rules exist.
+* **Prompting & templates**: store prompts + constraints in DB with versioning. Keep deterministic extraction for critical slots (price, date, place) and LLM only for fuzzy interpretation.
+* **Caching**: cache LLM outputs and low-confidence results re-run with additional user info.
+
+# Security & privacy (developer specifics)
+
+* **Payments**: never store raw PAN. Use payment provider tokenization (Stripe, Adyen) or HSM/vault-managed tokens. If storing references, only store a token ID in DB and use vault + strict access logs.
+* **Encryption**: AES-256 at rest for DB backups & S3; TLS 1.3 in transit. KMS for keys.
+* **PII minimization**: separate PII store with stricter access control and auditing. Pseudonymize event streams.
+* **Authentication & authz**: OAuth2 + JWT for sessions; scopes for payment actions. Use MFA for sensitive operations (provider admin).
+* **Audit & explainability**: every action has an immutable event log: who requested, what LLM prompt produced, what external API response returned, and decision rationale for automatic confirmation.
+* **Least privilege**: microservices only get minimal permissions; adapters run with provider-limited keys.
+* **PCI/PSD2 considerations** (developer note): design Transaction Service to be easily auditable and to integrate with 3DS flow if required.
+
+# Reliability & resilience
+
+* **Idempotency**: confirm endpoint requires `idempotency-key` to prevent double charges.
+* **Price locks**: ephemeral locks stored in Redis with TTL; UI shows timer synced to server `serverTime`.
+* **Retries & circuit breaker**: adapters use exponential backoff + circuit-breaker; fallbacks to "assistive mode".
+* **Bulkheads**: isolate heavy services (LLM inference) from transactional services (payments).
+* **Graceful degradation**: if aggregator fails, let user continue with manual provider selection or redirect to provider deep link.
+
+# Scalability & performance
+
+* Use horizontally scalable stateless services behind autoscaling groups.
+* Postgres for relational data; read replicas for analytics; Redis for ephemeral session/locks.
+* Use CDN for frontend assets; SSR for first paint (Next.js option).
+* Use connection pooling and batching for provider API calls (fan-out with bounded concurrency).
+* Observability: OpenTelemetry traces, Prometheus metrics, Grafana dashboards.
+
+# Real-time & concurrency
+
+* Price updates via WebSocket channels; if UX sees lock expiry, show a refresh CTA.
+* Prevent race conditions by server-side locking during confirm flow (Redis distributed locks).
+* For multi-tab: use BroadcastChannel or server-sent events to keep UI state consistent.
+
+# Testing & QA
+
+* **Unit tests**: Jest + RTL (components).
+* **E2E**: Playwright for flows (ride booking end-to-end mock).
+* **Contract tests**: Pact for adapter contracts (provider semantics).
+* **Integration tests**: use local adapters that simulate provider behaviors (latency, errors, expired locks).
+* **Security tests**: SAST, dependency scanning, pentesting for payment flows.
+* **Load tests**: k6 or Locust to simulate heavy offer refresh and booking spikes.
+
+# CI / CD and deploy
+
+* Monorepo: frontend / backend / adapters / infra under one repo.
+* CI: GitHub Actions (build/test/lint), run unit & integration; run contract tests on adapter PRs.
+* CD: image builds with immutable tags, push to registry; deploy to Kubernetes via Helm. For serverless: use Vercel (frontend) + AWS Lambda + step functions for orchestrations.
+* Use canary and feature flags (LaunchDarkly / Unleash) to toggle agent autonomy (ask always vs auto).
+
+# Observability & instrumentation
+
+* **Structured logs** (JSON) with correlation IDs.
+* **Tracing** (OpenTelemetry) across user request → dialog manager → adapter → provider.
+* **Metrics**: request latencies, errors per adapter, success rates, average time to confirm, undo rate.
+* **Alerts**: SLO-based alerts (e.g., >2% provider failures, price-lock expiries > threshold).
+* **Sentry** for frontend exceptions and tracing.
+
+# Developer ergonomics
+
+* **Storybook** for UI primitives & IntentCard.
+* **Design tokens**: Tailwind + tokens for brand colors; dark mode support.
+* **TypeScript everywhere** with strict mode.
+* **API client generation**: OpenAPI or GraphQL codegen for typed clients.
+* **Local dev**: docker-compose with mock adapters and a “simulator” suite of providers (good for QA).
+* **Observability in dev**: replay logs & simulated traces.
+
+# Example flow (technical sequence)
+
+1. Frontend `POST /intents` → create draft.
+2. Backend persists draft and triggers aggregator job (`offers.refresh` event).
+3. Adapter workers concurrently call providers (bounded concurrency), return normalized offers to `offers` table.
+4. Backend pushes offers to frontend via WebSocket.
+5. User selects provider; frontend `PATCH /intents/{id}/slots` with providerId.
+6. Frontend calls `POST /intents/{id}/confirm` with `idempotency-key`.
+7. Transaction Service reserves via provider API (or uses deep link) and charges via payment provider with `idempotency-key`.
+8. Transaction status emitted to Activity service and to frontend. Receipt created.
+
+# Good-first engineering milestones (dev phases)
+
+* **MVP (core dev)**:
+
+  * Chat + IntentCard UI (Essentials + Provider + Summary).
+  * Intent draft endpoints + persistence.
+  * One mock adapter + offer normalization.
+  * Confirm flow with mock transaction + Activity feed.
+  * Local dev harness and Storybook.
+* **M1 (reliability + infra)**:
+
+  * Payment tokenization integration.
+  * Redis locks & price locks, WebSocket push.
+  * Adapter retry/circuit-breaker patterns.
+  * Unit + E2E tests.
+* **M2 (scale + ML polish)**:
+
+  * LLM orchestrator for fuzzy parsing and disambiguation, caching layer.
+  * Add 3–5 real adapters (aggregators).
+  * Observability & SLOs.
+* **M3 (polish)**:
+
+  * Autonomy modes, undo window, user preferences.
+  * Accessibility, internationalization, localization (timezone handling).
+  * On-prem or private-host option for sensitive customers.
+
+# Developer decisions & trade-offs (brief)
+
+* **GraphQL vs REST:** REST + typed OpenAPI is simplest. GraphQL can help when UI needs many shapes of data but increases complexity for caching offers that change quickly. Either works; prefer REST for transactional clarity.
+* **Serverless vs k8s:** Serverless speeds up time to launch but complicates long-running orchestration (use Step Functions). Kubernetes provides more control (preferred for adapters & enterprise deployments).
+* **LLM usage:** minimize LLM dependency for safety-critical parsing (use deterministic extractors for dates/prices). Use LLMs for ambiguous cases and user-level suggestions.
+
+---
+
+If you want, next I can:
+
+* produce an **OpenAPI** spec for the core endpoints above,
+* generate the **DB schema (SQL)** for Intents/Offers/Receipts/Users,
+* or create a **Playwright test** that exercises the chat → card → confirm flow using the React mock you already have.
+
+Tell me which artifact you want first and I’ll produce it right away.
